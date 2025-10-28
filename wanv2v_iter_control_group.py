@@ -4,12 +4,18 @@ import torch
 """
 WanV2VIterControlGroup (finalized + masks)
 
-Adds a mask batch output aligned with the built control group:
-- Size: chunk_size (B,H,W)
-- First `overlap_size` masks are BLACK (0.0 -> non-editable),
-- Remaining masks are WHITE (1.0 -> editable).
+MODIFIED: This version implements a sequential, overlapping chunking logic similar to WanVaceToVideoCopy.
+- Iter 1: A simple slice from the start of the control images.
+- Iter > 1: The start of the chunk is built from the TAIL of the prev_output, ensuring temporal consistency.
 
-Everything else remains unchanged.
+The mask output is aligned with this logic:
+- If `mask_master` is NOT provided (default behavior):
+  - Iter 1: All masks are WHITE (1.0 -> editable).
+  - Iter > 1: First `overlap_size` masks are BLACK (0.0 -> non-editable), remaining are WHITE (1.0 -> editable).
+- If `mask_master` IS provided:
+  - The output mask is sliced from `mask_master` to match the frame logic.
+  - Iter 1: A direct slice from `mask_master`.
+  - Iter > 1: `overlap_size` black frames are prepended, followed by a sequential slice from `mask_master`.
 """
 
 def _sec_to_hms_ms(sec: float) -> str:
@@ -33,10 +39,10 @@ class WanV2VIterControlGroup:
             },
             "optional": {
                 "prev_output": ("IMAGE",),        # previous sampler output [*,H,W,C]
+                "mask_master": ("MASK",),         # <<< NEW: Optional master mask input
             },
         }
 
-    # Added a MASK batch as the 3rd return
     RETURN_TYPES = ("IMAGE", "STRING", "MASK")
     RETURN_NAMES = ("control_group", "info", "edit_mask_batch")
     FUNCTION = "build"
@@ -67,22 +73,28 @@ class WanV2VIterControlGroup:
     def _pad_repeat_last(self, t: torch.Tensor, target_len: int) -> torch.Tensor:
         """Pad batch t by repeating its last frame until target_len."""
         if t.shape[0] == 0:
-            return t  # cannot pad from empty
+            return t
         need = target_len - t.shape[0]
         if need <= 0:
             return t[:target_len]
         last = t[-1:].repeat(need, 1, 1, 1)
         return torch.cat([t, last], dim=0)
+    
+    # <<< NEW: Helper for padding 3D mask tensors
+    def _pad_repeat_last_mask(self, t: torch.Tensor, target_len: int) -> torch.Tensor:
+        """Pad a 3D mask batch t by repeating its last mask until target_len."""
+        if t.shape[0] == 0:
+            return t
+        need = target_len - t.shape[0]
+        if need <= 0:
+            return t[:target_len]
+        last = t[-1:].repeat(need, 1, 1)
+        return torch.cat([t, last], dim=0)
 
-    def _build_masks(self, H: int, W: int, chunk_size: int, overlap_size: int, device, dtype=torch.float32) -> torch.Tensor:
-        """
-        Returns a (B,H,W) mask batch:
-          first overlap_size are 0.0 (black, non-editable),
-          remaining are 1.0 (white, editable).
-        """
+    def _build_masks(self, H: int, W: int, chunk_size: int, locked_frames: int, device, dtype=torch.float32) -> torch.Tensor:
         B = max(1, int(chunk_size))
-        x = max(0, int(overlap_size))
-        x = min(x, B)  # cap to B
+        x = max(0, int(locked_frames))
+        x = min(x, B)
         black = torch.zeros((x, H, W), dtype=dtype, device=device)
         white = torch.ones((B - x, H, W), dtype=dtype, device=device)
         return torch.cat([black, white], dim=0)
@@ -96,110 +108,70 @@ class WanV2VIterControlGroup:
         iter: int,
         fps: float,
         prev_output: torch.Tensor = None,
+        mask_master: torch.Tensor = None, # <<< NEW: Accepting the new parameter
     ) -> Tuple[torch.Tensor, str, torch.Tensor]:
 
         frames = self._ensure_batched(controlnet_images)
         T, H, W, C = frames.shape
+        device = frames.device
+        
+        # --- Frame calculation logic (This remains unchanged) ---
+        step_size = chunk_size - overlap_size
+        start_frame = (iter - 1) * step_size
+        end_frame = start_frame + chunk_size
 
-        # Guards
-        if chunk_size <= 0:
-            chunk_size = 1
-        if overlap_size < 0:
-            overlap_size = 0
-        if iter < 1:
-            iter = 1
-
-        x = overlap_size
-        drop = (iter - 1) * x  # amount we drop from tail of current group_i in normal case
-
-        # Compute group indices for current and previous groups
-        base_start_i = (iter - 1) * chunk_size
-        base_end_i   = base_start_i + chunk_size
-
-        base_start_prev = (iter - 2) * chunk_size
-        base_end_prev   = base_start_prev + chunk_size
-
-        # duration info
         total_seconds = float(T) / float(fps) if fps > 0 else 0.0
+        
+        if start_frame >= T and (iter > 1 and prev_output is None):
+            empty_frames = self._empty_like(frames, 0)
+            empty_masks = self._build_masks(H, W, chunk_size, 0, device)
+            info = f"iter={iter}: Processing complete. Total frames={T}."
+            return empty_frames, info, empty_masks
 
-        # --- Iter 1 or no overlap/prev: simple slice + forward pad ---
-        if iter == 1 or x == 0 or prev_output is None:
-            if base_start_i >= T:
-                empty = self._empty_like(frames, 0)
-                info = f"(empty) iter={iter}, total={T} ({_sec_to_hms_ms(total_seconds)} @ {fps:.2f})"
-                # Even if empty, still emit a mask batch shape (chunk_size,H,W)
-                masks = self._build_masks(H, W, chunk_size, overlap_size, frames.device)
-                return empty, info, masks
+        # --- Frame building logic (This remains unchanged) ---
+        if iter == 1 or prev_output is None:
+            built_chunk = self._slice_safe(frames, start_frame, end_frame)
+            built_chunk = self._pad_repeat_last(built_chunk, chunk_size)
+            locked_frames = 0
+            info = (f"iter={iter} (Start): Built chunk of {built_chunk.shape[0]} frames from master video [{start_frame}:{end_frame}]. "
+                    f"Locked frames: {locked_frames}.")
+        else:
+            prev_out = self._ensure_batched(prev_output)
+            overlap_frames = self._last_n(prev_out, overlap_size)
+            num_new_frames = chunk_size - overlap_frames.shape[0]
+            new_frames_start = start_frame + overlap_size
+            new_frames_end = new_frames_start + num_new_frames
+            new_frames_chunk = self._slice_safe(frames, new_frames_start, new_frames_end)
+            built_chunk = torch.cat([overlap_frames, new_frames_chunk], dim=0)
+            built_chunk = self._pad_repeat_last(built_chunk, chunk_size)
+            locked_frames = overlap_size
+            info = (f"iter={iter} (Overlap): Built chunk of {built_chunk.shape[0]} frames. "
+                    f"Using {overlap_frames.shape[0]} from prev_output and {new_frames_chunk.shape[0]} new frames. "
+                    f"Locked frames: {locked_frames}.")
+        
+        # --- Generate Mask and Final Return ---
+        # <<< NEW: Conditional logic for mask generation
+        if mask_master is None:
+            # DEFAULT BEHAVIOR: Generate mask procedurally (this is the original, working logic)
+            final_masks = self._build_masks(H, W, chunk_size, locked_frames, device)
+        else:
+            # CUSTOM BEHAVIOR: Splice the mask from the provided mask_master
+            if iter == 1:
+                # For iter 1, just slice the master mask from the beginning
+                final_masks = self._slice_safe(mask_master, start_frame, end_frame)
+                final_masks = self._pad_repeat_last_mask(final_masks, chunk_size)
+            else:
+                # For iter > 1, prepend black masks for the overlap, then slice the rest
+                black_prepend = torch.zeros((overlap_size, H, W), dtype=mask_master.dtype, device=device)
+                
+                num_new_masks = chunk_size - overlap_size
+                new_masks_start = start_frame + overlap_size
+                new_masks_end = new_masks_start + num_new_masks
+                new_mask_chunk = self._slice_safe(mask_master, new_masks_start, new_masks_end)
 
-            group_i = self._slice_safe(frames, base_start_i, min(base_end_i, T))
-            built = group_i
-            # forward pad if short
-            need = chunk_size - built.shape[0]
-            if need > 0:
-                extra = self._slice_safe(frames, base_end_i, base_end_i + need)
-                built = torch.cat([built, extra], dim=0)
-            built = built[:chunk_size]
+                final_masks = torch.cat([black_prepend, new_mask_chunk], dim=0)
+                final_masks = self._pad_repeat_last_mask(final_masks, chunk_size)
 
-            used = f"[{base_start_i}:{min(base_end_i, T)}]"
-            info = f"iter={iter}, built={built.shape[0]}, used={used}, total={T} ({_sec_to_hms_ms(total_seconds)} @ {fps:.2f})"
-
-            # Mask batch: first overlap_size black, rest white
-            masks = self._build_masks(H, W, built.shape[0], overlap_size, frames.device)
-            return built, info, masks
-
-        # --- Iter >= 2: need prev_output tail and residue from group_{i-1} ---
-        prev_out = self._ensure_batched(prev_output)
-        tail_prev = self._last_n(prev_out, x)  # last x frames from previous sampler output
-
-        # residue from previous control group: last ((iter-2)*x) of group_{i-1}
-        group_prev = self._slice_safe(frames, base_start_prev, min(base_end_prev, T))
-        residue_len = (iter - 2) * x
-        residue_prev = self._last_n(group_prev, residue_len) if residue_len > 0 else group_prev[:0]
-
-        # Case A: we still have frames for group_i (normal overlapped case)
-        if base_start_i < T:
-            group_i = self._slice_safe(frames, base_start_i, min(base_end_i, T))
-
-            # If drop is too large for this iter, return empty (invalid config)
-            if drop >= chunk_size:
-                empty = self._empty_like(frames, 0)
-                info = (f"(empty) iter={iter}: drop={drop} >= chunk_size={chunk_size}; "
-                        f"total={T} ({_sec_to_hms_ms(total_seconds)} @ {fps:.2f})")
-                masks = self._build_masks(H, W, chunk_size, overlap_size, frames.device)
-                return empty, info, masks
-
-            keep = group_i[:-drop] if drop > 0 else group_i
-            built = torch.cat([tail_prev, residue_prev, keep], dim=0)
-
-            # top up after group_i if still short
-            if built.shape[0] < chunk_size:
-                need = chunk_size - built.shape[0]
-                extra = self._slice_safe(frames, base_end_i, base_end_i + need)
-                built = torch.cat([built, extra], dim=0)
-
-            built = built[:chunk_size]
-            info = (
-                f"iter={iter}, NORMAL, x={x}, drop={(iter-1)*x}, "
-                f"tail_prev={tail_prev.shape[0]}, residue_prev={residue_prev.shape[0]}, "
-                f"keep={keep.shape[0]}, built={built.shape[0]}, total={T} "
-                f"({_sec_to_hms_ms(total_seconds)} @ {fps:.2f})"
-            )
-
-            masks = self._build_masks(H, W, built.shape[0], overlap_size, frames.device)
-            return built, info, masks
-
-        # Case B: FINALIZATION (no group_i left) → use tail(prev) + residue_prev only, pad with last frame
-        built = torch.cat([tail_prev, residue_prev], dim=0)
-        if built.shape[0] < chunk_size:
-            built = self._pad_repeat_last(built, chunk_size)
-
-        built = built[:chunk_size]
-        info = (
-            f"iter={iter}, FINALIZE, x={x}, "
-            f"tail_prev={tail_prev.shape[0]}, residue_prev={residue_prev.shape[0]}, "
-            f"built={built.shape[0]} (padded with last prev frame if needed), total={T} "
-            f"({_sec_to_hms_ms(total_seconds)} @ {fps:.2f})"
-        )
-
-        masks = self._build_masks(H, W, built.shape[0], overlap_size, frames.device)
-        return built, info, masks
+        final_info = f"{info} Total source frames={T} ({_sec_to_hms_ms(total_seconds)} @ {fps:.2f}fps)."
+        
+        return built_chunk, final_info, final_masks

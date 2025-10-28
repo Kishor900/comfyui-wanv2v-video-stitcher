@@ -1,0 +1,5 @@
+Traceback (most recent call last):
+  File "G:\Ai\ComfyUI_windows_portable_nvidia\ComfyUI_windows_portable\ComfyUI\custom_nodes\comfyui-wanv2v-video-stitcher\__init__.py", line 21, in <module>
+    "VideoToFramesNode": VideoToFramesNode,
+                         ^^^^^^^^^^^^^^^^^
+NameError: name 'VideoToFramesNode' is not defined
